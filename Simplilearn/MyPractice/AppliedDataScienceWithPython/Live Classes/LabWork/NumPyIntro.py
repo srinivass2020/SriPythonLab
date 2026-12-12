@@ -9,6 +9,7 @@ print("2D Array Elements:\n", num_array_2d)
 print("Array Shape:", num_array.shape)
 print("Transposed Array:\n", array_transpose)
 print("Array Data Type:", num_array.dtype)
+
 print("Array Size:", num_array.size)
 print("Array Addition:\n", np.add(num_array_1, num_array_2))
 print("Array Subtraction:\n", np.subtract(num_array_2, num_array_1))
