@@ -1,0 +1,44 @@
+[environment]
+dotenv_path = D:\Workspace\AI\Keys\.env
+; Set a local Hugging Face token here, or provide it through the HF_TOKEN environment variable.
+; Do not commit a real token.
+hf_token =
+
+[application]
+api_title = Documentation Q&A
+default_provider = openai
+default_docs_path =
+temporary_directory_prefix = myfirstagent-
+
+[documents]
+text_extensions = .md, .txt
+pdf_extension = .pdf
+word_extension = .docx
+spreadsheet_extension = .xlsx
+chunk_size = 700
+chunk_overlap = 120
+chunk_boundary_ratio = 0.65
+chunk_separators = ["\n\n", "\n", ". ", "; ", " "]
+
+[retrieval]
+top_k = 5
+min_similarity = 0.25
+
+[uploads]
+max_size_mb = 25
+
+[models]
+openai_default = gpt-6.3-astra
+ollama_default = llama3.2
+embedding_model = all-MiniLM-L6-v2
+
+[openai]
+max_completion_tokens = 1000
+
+[ollama]
+host = http://localhost:11434
+num_predict = 1000
+temperature = 0.2
+
+[prompts]
+system = Use the supplied documentation excerpts as the primary source and cite the file names that support your answer. Use prior conversation only to understand follow-up references, not as evidence. If no excerpts are relevant or they do not contain enough information, say that the documentation does not specify the answer, then answer from general knowledge if possible and clearly label it as general knowledge. Never present general knowledge as though it came from the supplied resources, and state when you are uncertain.

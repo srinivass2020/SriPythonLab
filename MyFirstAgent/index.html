@@ -134,6 +134,45 @@
     border-top: 1px solid var(--line);
     align-items: flex-end;
   }
+  #config {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--line);
+  }
+  #config label { display: flex; flex-direction: column; gap: 4px; font-size: 0.82rem; color: var(--muted); }
+  #config input, #config select {
+    width: 100%;
+    min-width: 0;
+    font: inherit;
+    font-size: 0.9rem;
+    color: var(--ink);
+    background: var(--bot);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 8px;
+  }
+  #config .wide { grid-column: 1 / -1; }
+  #configure {
+    justify-self: start;
+    font: inherit;
+    font-weight: 600;
+    background: var(--user);
+    color: var(--user-ink);
+    border: 0;
+    border-radius: 8px;
+    padding: 8px 12px;
+    cursor: pointer;
+  }
+  #configure:disabled { opacity: 0.5; cursor: wait; }
+  button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible {
+    outline: 2px solid var(--user); outline-offset: 2px;
+  }
+  @media (max-width: 520px) {
+    #config { grid-template-columns: 1fr; }
+    #config .wide { grid-column: auto; }
+  }
   textarea {
     flex: 1;
     resize: none;
@@ -165,16 +204,39 @@
     </div>
   </header>
 
+  <form id="config">
+    <label>
+      Select model
+      <select id="provider" name="provider">
+        <option value="openai">OpenAI</option>
+        <option value="ollama">Ollama (local)</option>
+      </select>
+    </label>
+    <label>
+      Model name
+      <input id="model" name="model" type="text" required>
+    </label>
+    <label class="wide">
+      Documentation folder or file path (on the server)
+      <input id="docsPath" name="docs_path" type="text" placeholder="e.g. D:\Data\RAG\Personal">
+    </label>
+    <label class="wide">
+      Or upload documentation files (.md, .txt, .pdf, .docx, .xlsx)
+      <input id="files" name="files" type="file" multiple accept=".md,.txt,.pdf,.docx,.xlsx">
+    </label>
+    <button id="configure" class="wide" type="submit">Load documentation</button>
+  </form>
+
   <main id="messages" aria-live="polite">
     <div class="empty" id="empty">
       <strong>Ask about your documentation</strong>
-      Answers come only from the files in your docs folder, and each reply lists the files it used.
+      Answers prioritize the selected documentation and cite supporting files. Follow-ups use recent chat context; general-knowledge answers are labeled when the documents do not cover a question.
     </div>
   </main>
 
   <form id="form">
     <textarea id="input" rows="1" placeholder="Type your question" aria-label="Your question"></textarea>
-    <button id="send" type="submit">Send</button>
+    <button id="send" type="submit" disabled>Send</button>
   </form>
   <div class="hint">Enter to send, Shift+Enter for a new line</div>
 </div>
@@ -184,14 +246,28 @@
   const form = document.getElementById("form");
   const input = document.getElementById("input");
   const send = document.getElementById("send");
+  const provider = document.getElementById("provider");
+  const model = document.getElementById("model");
+  const docsPath = document.getElementById("docsPath");
+  const files = document.getElementById("files");
+  const configureForm = document.getElementById("config");
+  const configureButton = document.getElementById("configure");
   const empty = document.getElementById("empty");
   const dot = document.getElementById("dot");
   const statusText = document.getElementById("statusText");
 
   // Use the same server that served this page. Change this if the API runs elsewhere.
   const API_BASE = "";
+  let modelDefaults = {};
+  let conversationHistory = [];
 
   function scrollDown() { messages.scrollTop = messages.scrollHeight; }
+
+  function clearConversation() {
+    conversationHistory = [];
+    messages.innerHTML = "";
+    messages.appendChild(empty);
+  }
 
   function addMessage(role, text, sources, isError) {
     if (empty) empty.remove();
@@ -228,6 +304,7 @@
   }
 
   async function ask(question) {
+    const history = conversationHistory.slice(-8);
     addMessage("user", question);
     input.value = "";
     autosize();
@@ -237,7 +314,12 @@
       const res = await fetch(API_BASE + "/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question })
+        body: JSON.stringify({
+          question,
+          provider: provider.value,
+          model: model.value.trim(),
+          history
+        })
       });
       typing.remove();
       if (!res.ok) {
@@ -249,6 +331,11 @@
       } else {
         const data = await res.json();
         addMessage("bot", data.answer, data.sources);
+        conversationHistory = [
+          ...history,
+          { role: "user", content: question },
+          { role: "assistant", content: data.answer }
+        ].slice(-8);
       }
     } catch (err) {
       typing.remove();
@@ -274,20 +361,57 @@
   });
   input.addEventListener("input", autosize);
 
-  document.getElementById("clear").addEventListener("click", () => {
-    messages.innerHTML = "";
-    messages.appendChild(empty);
+  provider.addEventListener("change", () => {
+    model.value = modelDefaults[provider.value] || "";
   });
+
+  configureForm.addEventListener("submit", async e => {
+    e.preventDefault();
+    configureButton.disabled = true;
+    send.disabled = true;
+    statusText.textContent = "Indexing documentation…";
+    const formData = new FormData();
+    formData.append("docs_path", docsPath.value.trim());
+    Array.from(files.files).forEach(file => formData.append("files", file));
+    try {
+      const res = await fetch(API_BASE + "/configure", { method: "POST", body: formData });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Could not load documentation.");
+      clearConversation();
+      dot.className = "dot ok";
+      statusText.textContent = data.chunks_indexed + " chunks indexed";
+      send.disabled = false;
+    } catch (err) {
+      dot.className = "dot bad";
+      statusText.textContent = err.message;
+    } finally {
+      configureButton.disabled = false;
+    }
+  });
+
+  document.getElementById("clear").addEventListener("click", clearConversation);
 
   fetch(API_BASE + "/health")
     .then(r => r.json())
     .then(d => {
-      dot.className = "dot ok";
-      statusText.textContent = d.chunks_indexed + " chunks indexed";
+      modelDefaults = d.models || {};
+      provider.options[0].textContent = "OpenAI — " + (modelDefaults.openai || "default model");
+      provider.options[1].textContent = "Ollama — " + (modelDefaults.ollama || "default model");
+      provider.value = d.default_provider || "openai";
+      model.value = modelDefaults[provider.value] || "";
+      docsPath.value = d.docs_path || "";
+      if (d.chunks_indexed) {
+        dot.className = "dot ok";
+        statusText.textContent = d.chunks_indexed + " chunks indexed";
+        send.disabled = false;
+      } else {
+        statusText.textContent = "Choose documentation to begin";
+      }
     })
     .catch(() => {
       dot.className = "dot bad";
       statusText.textContent = "Server not reachable";
+      send.disabled = true;
     });
 
   input.focus();

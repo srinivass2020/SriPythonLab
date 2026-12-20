@@ -1,55 +1,129 @@
-"""
-Simple RAG API.
+"""Local documentation Q&A API supporting OpenAI and Ollama.
 
-1. On startup: load .md, .txt, .pdf, .docx, and .xlsx docs, split into chunks,
-   and embed them locally.
-2. POST /ask: embed the question, find the closest chunks, send them to an OpenAI
-   ChatGPT model, return the answer plus the sources used.
-
-Run:  uvicorn app:app --reload
-Chat: http://127.0.0.1:8000/       (chat UI)
-Docs: http://127.0.0.1:8000/docs   (interactive page to try the API)
+Run from this directory with: uvicorn app:app --reload
 """
+
+import configparser
+import json
 import os
+import tempfile
+import threading
+from functools import lru_cache
 from pathlib import Path
+from typing import Literal
+from uuid import uuid4
 
 import numpy as np
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+import ollama
 from docx import Document
-from openai import OpenAI
-from openpyxl import load_workbook
-from pypdf import PdfReader
-from pydantic import BaseModel
-from sentence_transformers import SentenceTransformer
 from dotenv import load_dotenv
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from openai import OpenAI, OpenAIError
+from openpyxl import load_workbook
+from pydantic import BaseModel, Field
+from pypdf import PdfReader
+from sentence_transformers import SentenceTransformer
 
-# Load environment variables (e.g., OpenAI API keys) from a .env file located on the local system
-env_path = r'D:\Workspace\AI\Keys\OpenAI\.env'
-load_dotenv(env_path)
+CONFIG_PATH = Path(__file__).with_name("configurations.txt")
+config = configparser.ConfigParser()
+if not config.read(CONFIG_PATH, encoding="utf-8"):
+    raise FileNotFoundError(f"Configuration file not found: {CONFIG_PATH}")
 
-DOCS_DIR = Path(os.getenv("DOCS_DIR", r"D:\Data\RAG\Personal"))  # place supported documents here
-SUPPORTED_EXTENSIONS = {".md", ".txt", ".pdf", ".docx", ".xlsx"}
-CHUNK_SIZE = 500                 # keep chunks within the embedder's effective input length
-CHUNK_OVERLAP = 80               # preserve context between neighboring chunks
-TOP_K = 6                        # number of relevant chunks sent to the model
-MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")   # change to any chat model your key can use
+dotenv_path = config.get("environment", "dotenv_path")
+load_dotenv(dotenv_path or None)
+hf_token = os.getenv("HF_TOKEN") or config.get("environment", "hf_token").strip()
+if hf_token:
+    os.environ["HF_TOKEN"] = hf_token
 
-embedder = SentenceTransformer("all-MiniLM-L6-v2")   # small, free, runs locally
-client = OpenAI()                                     # reads OPENAI_API_KEY from env
+TEXT_EXTENSIONS = {
+    extension.strip().lower()
+    for extension in config.get("documents", "text_extensions").split(",")
+    if extension.strip()
+}
+PDF_EXTENSION = config.get("documents", "pdf_extension").strip().lower()
+WORD_EXTENSION = config.get("documents", "word_extension").strip().lower()
+SPREADSHEET_EXTENSION = config.get("documents", "spreadsheet_extension").strip().lower()
+SUPPORTED_EXTENSIONS = TEXT_EXTENSIONS | {
+    PDF_EXTENSION,
+    WORD_EXTENSION,
+    SPREADSHEET_EXTENSION,
+}
+CHUNK_SIZE = config.getint("documents", "chunk_size")
+CHUNK_OVERLAP = config.getint("documents", "chunk_overlap")
+CHUNK_BOUNDARY_RATIO = config.getfloat("documents", "chunk_boundary_ratio")
+CHUNK_SEPARATORS = tuple(json.loads(config.get("documents", "chunk_separators")))
+TOP_K = config.getint("retrieval", "top_k")
+MIN_SIMILARITY = config.getfloat("retrieval", "min_similarity")
+MAX_UPLOAD_SIZE_MB = config.getint("uploads", "max_size_mb")
+MAX_UPLOAD_SIZE = MAX_UPLOAD_SIZE_MB * 1024 * 1024
+DEFAULT_PROVIDER = os.getenv(
+    "MODEL_PROVIDER", config.get("application", "default_provider")
+).lower()
+if DEFAULT_PROVIDER not in {"openai", "ollama"}:
+    DEFAULT_PROVIDER = config.get("application", "default_provider").lower()
+DEFAULT_MODELS = {
+    "openai": os.getenv("OPENAI_MODEL", config.get("models", "openai_default")),
+    "ollama": os.getenv("OLLAMA_MODEL", config.get("models", "ollama_default")),
+}
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", config.get("ollama", "host"))
+DEFAULT_DOCS_PATH = os.getenv(
+    "DOCS_DIR", config.get("application", "default_docs_path")
+)
+EMBEDDING_MODEL = config.get("models", "embedding_model")
+API_TITLE = config.get("application", "api_title")
+OPENAI_MAX_COMPLETION_TOKENS = config.getint("openai", "max_completion_tokens")
+OLLAMA_NUM_PREDICT = config.getint("ollama", "num_predict")
+OLLAMA_TEMPERATURE = config.getfloat("ollama", "temperature")
+SYSTEM_PROMPT = config.get("prompts", "system")
+
+app = FastAPI(title=API_TITLE)
+state_lock = threading.Lock()
+upload_temp = tempfile.TemporaryDirectory(
+    prefix=config.get("application", "temporary_directory_prefix")
+)
 
 
-# ---------- Indexing ----------
+class Index:
+    def __init__(self, chunks: list[str], sources: list[str], vectors: np.ndarray):
+        self.chunks = chunks
+        self.sources = sources
+        self.vectors = vectors
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class Question(BaseModel):
+    question: str = Field(min_length=1)
+    provider: Literal["openai", "ollama"]
+    model: str = Field(min_length=1, max_length=128)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=8)
+
+
+current_index: Index | None = None
+current_sources: list[str] = []
+current_docs_path = DEFAULT_DOCS_PATH
+
+
+@lru_cache(maxsize=1)
+def get_embedder() -> SentenceTransformer:
+    return SentenceTransformer(EMBEDDING_MODEL)
+
+
 def chunk_text(text: str) -> list[str]:
     text = text.strip()
-    chunks, start = [], 0
+    chunks = []
+    start = 0
     while start < len(text):
         end = min(start + CHUNK_SIZE, len(text))
         if end < len(text):
-            min_boundary = start + int(CHUNK_SIZE * 0.65)
+            min_boundary = start + int(CHUNK_SIZE * CHUNK_BOUNDARY_RATIO)
             boundaries = [
                 (text.rfind(separator, min_boundary, end), separator)
-                for separator in ("\n\n", "\n", ". ", "; ", " ")
+                for separator in CHUNK_SEPARATORS
             ]
             boundary, separator = max(boundaries, key=lambda item: item[0])
             if boundary >= min_boundary:
@@ -71,11 +145,11 @@ def chunk_text(text: str) -> list[str]:
 
 def read_document(path: Path) -> str:
     suffix = path.suffix.lower()
-    if suffix in {".md", ".txt"}:
+    if suffix in TEXT_EXTENSIONS:
         return path.read_text(encoding="utf-8")
-    if suffix == ".pdf":
+    if suffix == PDF_EXTENSION:
         return "\n".join(page.extract_text() or "" for page in PdfReader(path).pages)
-    if suffix == ".docx":
+    if suffix == WORD_EXTENSION:
         document = Document(path)
         parts = [paragraph.text for paragraph in document.paragraphs]
         parts.extend(
@@ -83,7 +157,7 @@ def read_document(path: Path) -> str:
             for table in document.tables
         )
         return "\n".join(parts)
-    if suffix == ".xlsx":
+    if suffix == SPREADSHEET_EXTENSION:
         workbook = load_workbook(path, read_only=True, data_only=True)
         try:
             sheets = []
@@ -99,68 +173,161 @@ def read_document(path: Path) -> str:
     return ""
 
 
-def build_index():
-    chunks, sources = [], []
-    for path in DOCS_DIR.glob("**/*"):
-        if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS:
-            for c in chunk_text(read_document(path)):
-                chunks.append(c)
-                sources.append(path.name)
+def documents_from_path(raw_path: str) -> list[Path]:
+    if not raw_path.strip():
+        return []
+    path = Path(raw_path).expanduser()
+    if not path.exists():
+        raise HTTPException(status_code=400, detail=f"Documentation path does not exist: {path}")
+    if path.is_file():
+        candidates = [path]
+    elif path.is_dir():
+        candidates = list(path.rglob("*"))
+    else:
+        raise HTTPException(status_code=400, detail="Documentation path must be a file or folder.")
+    return [
+        item for item in candidates
+        if item.is_file() and item.suffix.lower() in SUPPORTED_EXTENSIONS
+    ]
+
+
+def build_index(paths: list[Path]) -> Index:
+    chunks: list[str] = []
+    sources: list[str] = []
+    for path in paths:
+        for chunk in chunk_text(read_document(path)):
+            chunks.append(chunk)
+            sources.append(path.name)
     if not chunks:
-        raise RuntimeError(
-            f"No readable content found in supported documents in {DOCS_DIR}/ "
-            f"({', '.join(sorted(SUPPORTED_EXTENSIONS))})"
+        extensions = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"No readable content found. Supported document types: {extensions}.",
         )
-    vectors = embedder.encode(chunks, normalize_embeddings=True)
-    return chunks, sources, vectors
+    vectors = get_embedder().encode(chunks, normalize_embeddings=True)
+    return Index(chunks, sources, np.asarray(vectors))
 
 
-CHUNKS, SOURCES, VECTORS = build_index()
+def retrieve(question: str, index: Index) -> list[tuple[str, str, float]]:
+    query_vector = get_embedder().encode([question], normalize_embeddings=True)[0]
+    scores = index.vectors @ query_vector
+    best = np.argsort(scores)[::-1][:TOP_K]
+    return [
+        (index.chunks[i], index.sources[i], float(scores[i]))
+        for i in best
+        if scores[i] >= MIN_SIMILARITY
+    ]
 
 
-# ---------- Retrieval ----------
-def retrieve(question: str, k: int = TOP_K):
-    q = embedder.encode([question], normalize_embeddings=True)[0]
-    scores = VECTORS @ q                       # cosine similarity (vectors are normalized)
-    top = np.argsort(scores)[::-1][:k]
-    return [(CHUNKS[i], SOURCES[i], float(scores[i])) for i in top]
+@app.post("/configure")
+def configure(
+    docs_path: str = Form(default=""),
+    files: list[UploadFile] | None = File(default=None),
+):
+    paths = documents_from_path(docs_path)
+    uploaded_paths = []
+    upload_batch = Path(upload_temp.name) / uuid4().hex
+    for position, upload in enumerate(files or []):
+        filename = Path((upload.filename or "").replace("\\", "/")).name
+        if not filename or Path(filename).suffix.lower() not in SUPPORTED_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported document type: {filename or 'unnamed file'}.",
+            )
+        content = upload.file.read(MAX_UPLOAD_SIZE + 1)
+        if len(content) > MAX_UPLOAD_SIZE:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{filename} exceeds the {MAX_UPLOAD_SIZE_MB} MB upload limit.",
+            )
+        stored_path = upload_batch / str(position) / filename
+        stored_path.parent.mkdir(parents=True, exist_ok=True)
+        stored_path.write_bytes(content)
+        uploaded_paths.append(stored_path)
 
+    all_paths = paths + uploaded_paths
+    if not all_paths:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide a documentation file/folder path or upload at least one supported file.",
+        )
 
-# ---------- API ----------
-app = FastAPI(title="Simple RAG Agent")
-
-
-class Question(BaseModel):
-    question: str
+    new_index = build_index(all_paths)
+    source_names = sorted(set(new_index.sources))
+    global current_index, current_sources, current_docs_path
+    with state_lock:
+        current_index = new_index
+        current_sources = source_names
+        current_docs_path = docs_path.strip()
+    return {"chunks_indexed": len(new_index.chunks), "indexed_sources": source_names}
 
 
 @app.post("/ask")
 def ask(body: Question):
-    hits = retrieve(body.question)
-    context = "\n\n---\n\n".join(f"[{src}]\n{text}" for text, src, _ in hits)
+    with state_lock:
+        index = current_index
+    if index is None:
+        raise HTTPException(status_code=400, detail="Load documentation before asking a question.")
 
-    response = client.chat.completions.create(
-        model=MODEL,
-        max_tokens=1000,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Answer using only the supplied documentation excerpts. Treat them as the "
-                    "source of truth: do not invent or infer employers, dates, skills, or "
-                    "achievements. If the excerpts do not support an answer, say what information "
-                    "is missing. Mention the source file names you relied on."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"Documentation excerpts:\n\n{context}\n\nQuestion: {body.question}",
-            },
+    recent_history = body.history[-4:]
+    retrieval_query = f"Current question: {body.question}"
+    if recent_history:
+        recent_context = "\n".join(
+            f"{turn.role}: {turn.content[:1000]}" for turn in recent_history
+        )
+        retrieval_query += f"\n\nRecent conversation:\n{recent_context}"
+    hits = retrieve(retrieval_query, index)
+    if hits:
+        context = "\n\n---\n\n".join(
+            f"[{source}]\n{text}" for text, source, _ in hits
+        )
+    else:
+        context = "No documentation excerpts were relevant enough to use."
+    messages = [
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT,
+        },
+        *[
+            {"role": turn.role, "content": turn.content}
+            for turn in body.history
         ],
-    )
+        {
+            "role": "user",
+            "content": f"Documentation excerpts:\n\n{context}\n\nQuestion: {body.question}",
+        },
+    ]
+
+    if body.provider == "openai":
+        try:
+            response = OpenAI().chat.completions.create(
+                model=body.model,
+                max_completion_tokens=OPENAI_MAX_COMPLETION_TOKENS,
+                messages=messages,
+            )
+        except OpenAIError as exc:
+            raise HTTPException(status_code=503, detail=f"OpenAI request failed: {exc}") from exc
+        answer = response.choices[0].message.content or ""
+    else:
+        try:
+            response = ollama.Client(host=OLLAMA_HOST).chat(
+                model=body.model,
+                options={
+                    "num_predict": OLLAMA_NUM_PREDICT,
+                    "temperature": OLLAMA_TEMPERATURE,
+                },
+                messages=messages,
+            )
+        except (ollama.RequestError, ollama.ResponseError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Ollama request failed: {exc}. Check that Ollama is running and the model is available.",
+            ) from exc
+        answer = response.message.content
+
     return {
-        "answer": response.choices[0].message.content,
-        "sources": sorted({src for _, src, _ in hits}),
+        "answer": answer,
+        "sources": sorted({source for _, source, _ in hits}),
     }
 
 
@@ -171,8 +338,15 @@ def index():
 
 @app.get("/health")
 def health():
+    with state_lock:
+        indexed_count = len(current_index.chunks) if current_index else 0
+        sources = current_sources.copy()
+        docs_path = current_docs_path
     return {
         "status": "ok",
-        "chunks_indexed": len(CHUNKS),
-        "indexed_sources": sorted(set(SOURCES)),
+        "chunks_indexed": indexed_count,
+        "indexed_sources": sources,
+        "docs_path": docs_path,
+        "default_provider": DEFAULT_PROVIDER,
+        "models": DEFAULT_MODELS,
     }
