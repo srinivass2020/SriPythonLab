@@ -304,7 +304,9 @@
   }
 
   async function ask(question) {
-    const history = conversationHistory.slice(-8);
+    const history = conversationHistory
+      .filter(turn => typeof turn.content === "string" && turn.content.trim())
+      .slice(-8);
     addMessage("user", question);
     input.value = "";
     autosize();
@@ -324,9 +326,17 @@
       typing.remove();
       if (!res.ok) {
         let detail = "";
-        try { detail = (await res.json()).detail || ""; } catch (e) {}
+        try {
+          const error = await res.json();
+          detail = Array.isArray(error.detail)
+            ? error.detail.map(item => {
+                const location = Array.isArray(item.loc) ? item.loc.join(".") : "";
+                return (location ? location + ": " : "") + item.msg;
+              }).join("; ")
+            : (error.detail || "");
+        } catch (e) {}
         addMessage("bot", "The server returned an error (" + res.status + "). " +
-          (detail ? String(detail) + " " : "") +
+          (detail ? detail + " " : "") +
           "Check the terminal running the API for details.", null, true);
       } else {
         const data = await res.json();
